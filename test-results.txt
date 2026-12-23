@@ -1,0 +1,23 @@
+test_non_owner_cannot_delete (test_secure_object_store.TestAuthorization.test_non_owner_cannot_delete) ... ok
+test_revoke_and_expired_access (test_secure_object_store.TestAuthorization.test_revoke_and_expired_access) ... ok
+test_unauthorized_read (test_secure_object_store.TestAuthorization.test_unauthorized_read) ... ok
+test_delete_object (test_secure_object_store.TestNormalOperations.test_delete_object) ... ok
+test_list_and_info_objects (test_secure_object_store.TestNormalOperations.test_list_and_info_objects) ... ok
+test_new_write_and_read (test_secure_object_store.TestNormalOperations.test_new_write_and_read) ... ok
+test_share_read_access_with_x25519_wrap (test_secure_object_store.TestNormalOperations.test_share_read_access_with_x25519_wrap) ... ok
+test_share_write_access (test_secure_object_store.TestNormalOperations.test_share_write_access) ... ok
+test_write_increments_version (test_secure_object_store.TestNormalOperations.test_write_increments_version) ... ok
+test_replay_detection (test_secure_object_store.TestReplayAndServerAuth.test_replay_detection) ... ok
+test_server_trust_requires_pinned_key (test_secure_object_store.TestReplayAndServerAuth.test_server_trust_requires_pinned_key) ... ok
+test_byte_tampering_in_ciphertext (test_secure_object_store.TestTamperingAndRollback.test_byte_tampering_in_ciphertext) ... ok
+test_competing_update_rejected (test_secure_object_store.TestTamperingAndRollback.test_competing_update_rejected) ... ok
+test_cross_object_substitution (test_secure_object_store.TestTamperingAndRollback.test_cross_object_substitution) ... ok
+test_fresh_client_downloads_latest (test_secure_object_store.TestTamperingAndRollback.test_fresh_client_downloads_latest) ... ok
+test_get_version_commit_status (test_secure_object_store.TestTamperingAndRollback.test_get_version_commit_status) ... ok
+test_rollback_old_package_on_disk (test_secure_object_store.TestTamperingAndRollback.test_rollback_old_package_on_disk) ... ok
+test_stale_server_commitment_rejected_by_client_history (test_secure_object_store.TestTamperingAndRollback.test_stale_server_commitment_rejected_by_client_history) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.723s
+
+OK

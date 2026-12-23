@@ -1,0 +1,174 @@
+\documentclass[10pt]{article}
+\usepackage[left=0.8in,right=0.8in,top=0.8in,bottom=0.8in]{geometry}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\urlstyle{rm}
+\usepackage{url}
+\IfFileExists{titlesec.sty}{\usepackage[compact]{titlesec}}{}
+
+\setlist[itemize]{leftmargin=1.5em,itemsep=2pt,topsep=4pt}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=2pt,topsep=4pt}
+
+\title{CNT 5410: Computer and Network Security\\
+ \Large Final Report: {\textcolor{purple}{Secure Object Store with Rollback Detection}}\\
+ \large Option 1 --- Structured Project}
+\author{Bindhu Sree Reddy Alla \\ {\em (Point of Contact)} \\
+bindhusreer.alla@ufl.edu \and Parvathi Nalla \\ parvathinalla@ufl.edu}
+\date{November 29, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Introduction}
+A shared object store must allow authorized users to create, read, update, list, share, and delete objects while keeping sensitive object contents confidential from both network eavesdroppers and an honest-but-curious storage server. Standard authenticated encryption with associated data (AEAD), such as AES-256-GCM, guarantees that ciphertext has not been modified since it was encrypted and binds it to metadata such as the object identifier. However, authentication alone does not establish \emph{freshness}. If an attacker with access to the server's disk storage replaces the current encrypted package for an object with an earlier valid package from the same object, the old ciphertext and authentication tag still verify cleanly. A client that relies solely on decryption and tag verification will silently accept stale data.
+
+In this project, we designed and implemented a multi-user Secure Object Store in Python over TCP (\texttt{client.py}, \texttt{server.py}, \texttt{crypto.py}, \texttt{objects.py}, and \texttt{utils.py}) that provides end-to-end confidentiality, mutual authentication, replay protection, access control, and dual-anchor rollback detection:
+\begin{enumerate}
+    \item \textbf{Mutual authentication and replay protection:} Clients sign every TCP command using Ed25519 over a canonicalized SHA-256 hash with a timestamp and 16-byte random nonce. The server enforces a 120-second freshness window and tracks seen \texttt{(public\_key, nonce)} pairs to reject replayed requests. Every server reply is signed with the server's Ed25519 key bound to the initiating request and verified against a client-pinned server public key.
+    \item \textbf{Cryptographic sharing and versioned AAD:} Clients derive Ed25519 signing keys and X25519 encryption keys via PBKDF2-HMAC-SHA256 and HKDF-SHA256, sign and encrypt object payloads under AES-256-GCM with version-bound associated data (\texttt{object\_id:version}), and wrap per-object Content Encryption Keys (CEKs) for authorized recipients using ephemeral X25519 ECDH.
+    \item \textbf{Dual-anchor rollback detection:} We enforce monotonic object versions via optimistic concurrency (\texttt{expected\_prev\_version}) under a server lock, maintain authoritative committed version and SHA-256 digest records in server memory separate from attacker-writable disk files, and maintain a client-side trusted version record verified on every read.
+\end{enumerate}
+
+\section{Background \& Related Work}
+Authenticated encryption (AEAD) schemes such as AES-GCM simultaneously provide confidentiality and integrity for a plaintext and optional associated data (AAD)~\cite{mcgrew2008rfc5116,nist2007gcm}. Binding the object identifier and version number into the AAD prevents cross-object substitution (swapping ciphertext from object $B$ into object $A$) and version-field tampering. Nevertheless, AEAD verification only proves that a package was produced under the correct key with the stated AAD at some point in the past.
+
+Modern public-key primitives provide compact, high-security authentication and key agreement. Ed25519~\cite{rfc8032eddsa} offers deterministic, fast digital signatures over SHA-256 digests of canonicalized JSON commands, while X25519~\cite{rfc7748x25519} enables ephemeral Elliptic-Curve Diffie-Hellman (ECDH) key wrapping for multi-recipient file sharing. Password-based key derivation via PBKDF2-HMAC-SHA256~\cite{rfc8018pkcs5} and domain-separated key expansion via HKDF-SHA256~\cite{rfc5869hkdf} allow clients to derive independent signing, encryption, and wrapping keys from a single master secret. Pairing signed commands with timestamps and 16-byte random nonces allows the server to enforce a freshness window and reject replayed requests by tracking previously accepted \texttt{(public\_key, nonce)} pairs~\cite{bind2026lec20}.
+
+The problem of stale-but-valid data in untrusted remote storage is well known from systems such as SUNDR~\cite{li2004sundr} and SPORC~\cite{feldman2010sporc}. Without a trusted freshness reference, a client cannot distinguish the latest version of an object from a valid historical snapshot. Our design addresses this in the honest-but-curious server model by separating the server's authoritative version/digest commitment from the disk storage directory and pairing it with client-side version history.
+
+\section{Threat Model}
+Our system consists of registered users running client applications and a shared multi-threaded TCP storage server. Protected assets include object plaintext contents, user private signing and encryption keys, object CEKs, access-control lists (ACLs) with optional expiration timestamps, and trusted version/digest records.
+
+\subsection*{Security Goals}
+\begin{itemize}
+    \item \textbf{Confidentiality:} Only the object owner and users explicitly granted read or write access (and possessing an unwrapped CEK) may decrypt object contents. Network attackers and the honest-but-curious server must not learn plaintext contents.
+    \item \textbf{Integrity and Authenticity:} Clients must detect bit-level tampering, forged packages, unauthorized writers, and cross-object substitutions.
+    \item \textbf{Authentication and Authorization:} Both client requests and server responses must be mutually authenticated. Replayed signed commands within the 120-second window must be rejected, and all operations must enforce ownership, ACL permissions, and share expirations.
+    \item \textbf{Rollback Detection:} If a client has a trusted record of a confirmed object version, it must reject any older valid package for that object, as well as any different package claiming to be the same recorded version whose SHA-256 digest does not match.
+\end{itemize}
+
+\subsection*{Adversary Model, Trust Assumptions, and Non-Goals}
+Table~\ref{tab:threat-model} summarizes the four adversaries considered in our expanded threat model and the corresponding system defenses.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{p{1.35in}p{2.35in}p{2.55in}}
+\toprule
+\textbf{Adversary} & \textbf{Capabilities} & \textbf{Primary Defenses} \\
+\midrule
+Network attacker & Observes, drops, modifies, injects, or replays TCP messages. & Ed25519 signed requests (120s window + nonce replay set) and signed server responses. \\
+Malicious registered client & Sends arbitrary authenticated commands; guesses 32-hex object IDs. & Server-side ACLs, ownership checks, share expirations, and X25519 CEK wrapping. \\
+Honest-but-curious server & Follows protocol and ACLs, but inspects stored files and metadata. & Client-side Ed25519 signing + AES-256-GCM encryption; CEKs never sent in plaintext. \\
+Storage attacker & Reads, truncates, replaces, or restores files under \texttt{objects/}. & AES-GCM + AAD (\texttt{object\_id:version}), server in-memory commitments, client version history. \\
+\bottomrule
+\end{tabular}
+\caption{Adversary capabilities and mitigations in the expanded threat model.}
+\label{tab:threat-model}
+\end{table}
+
+We assume honest clients protect their passwords, derived keys, and local configuration files; server public-key pinning occurs through a trusted initial setup channel; and the running server process enforces ACLs and maintains its in-memory \texttt{committed\_versions} table outside the attacker-writable \texttt{objects/} directory. Denial-of-service, traffic analysis, compromised client endpoints, a fully malicious server, and key recovery remain explicit non-goals. Object IDs, owner public keys, version numbers, ACLs, and approximate package sizes remain visible to the server.
+
+\section{Approach \& Implementation}
+\subsection{System Architecture}
+The system is organized into five core Python modules inside \texttt{code/}:
+\begin{itemize}
+    \item \texttt{utils.py}: Provides deterministic JSON serialization (\texttt{serialize\_command} / \texttt{deserialize\_command}) that base64-encodes all \texttt{bytes} fields under \texttt{\_b64} keys, 8-byte length-prefixed TCP framing (\texttt{send\_message} / \texttt{recv\_message} up to 32~MiB), and atomic file writes (\texttt{write\_json\_atomic}, \texttt{write\_bytes\_atomic}) via temporary files and \texttt{os.replace}.
+    \item \texttt{objects.py}: Manages 32-character hex object IDs and maps each object to \texttt{storage\_root/objects/<2hex>/<id>} (encrypted package) and \texttt{<id>.json} (ACL sidecar).
+    \item \texttt{crypto.py}: Implements PBKDF2/HKDF key derivation, AES-256-GCM authenticated encryption, Ed25519 payload and RPC signatures, X25519 CEK wrapping, and server response signing/verification.
+    \item \texttt{server.py}: Implements a thread-pooled TCP server (\texttt{ServerState}) with per-subsystem locks (\texttt{signup\_lock}, \texttt{object\_lock}, \texttt{auth\_lock}) and all nine command handlers.
+    \item \texttt{client.py}: Provides both the CLI entry point and modular command functions (\texttt{cmd\_signup}, \texttt{cmd\_new}, \texttt{cmd\_list}, \texttt{cmd\_info}, \texttt{cmd\_read}, \texttt{cmd\_write}, \texttt{cmd\_share}, \texttt{cmd\_delete}, \texttt{cmd\_get\_version}).
+\end{itemize}
+
+\subsection{Cryptographic Design and Key Hierarchy}
+Each user derives a 32-byte master seed from \texttt{(username, password, 16-byte salt)} using PBKDF2-HMAC-SHA256 (100,000 iterations), length-prefixing the username to prevent credential collisions. Two independent keys are derived from the master seed via HKDF-SHA256: an Ed25519 signing keypair (domain info \texttt{ed25519-signing}) and an X25519 encryption keypair (domain info \texttt{x25519-encryption}).
+
+On \texttt{cmd\_write}, the client constructs version-bound associated data $\text{AAD} = \texttt{object\_id} \parallel \texttt{":"} \parallel \text{version}_{64\text{-bit}}$. Using \texttt{crypto.sign\_encrypt}, the client signs the plaintext with its Ed25519 key (prefixed by \texttt{secure-storage-payload-v1\textbackslash x00}), generates a fresh 256-bit CEK and 96-bit nonce, and encrypts the signed payload with AES-256-GCM under $\text{AAD}$. The client then calls \texttt{crypto.wrap\_cek} for every authorized recipient's X25519 public key (obtained from \texttt{cmd\_info}): each recipient header contains an ephemeral X25519 public key, a 12-byte nonce, and the CEK encrypted under an HKDF-derived wrapping key bound to the ephemeral key, recipient key, and $\text{AAD}$. The resulting package dictionary---\texttt{\{version, writer\_public\_key, ciphertext, headers\}}---is serialized deterministically and uploaded.
+
+\subsection{Authentication, Replay Protection, and Access Control}
+To prevent unauthorized commands, request replays, and response spoofing, all protocol messages are mutually authenticated:
+\begin{itemize}
+    \item \textbf{Replay protection:} \texttt{decode\_and\_verify\_command} computes the SHA-256 hash of the canonicalized command (excluding \texttt{authenticator}), verifies the Ed25519 signature over \texttt{secure-storage-auth-v1\textbackslash x00 || timestamp || nonce || hash}, and atomically checks and inserts \texttt{(public\_key\_bytes, nonce\_bytes)} into \texttt{seen\_authenticators} under \texttt{auth\_lock}. Any duplicate request within the 120-second window is rejected with \texttt{"Replay detected"}.
+    \item \textbf{Mutual server authentication:} On every response, the server calls \texttt{crypto.sign\_response} to sign \texttt{\{request\_nonce, request\_signature, response\}} (prefixed by \texttt{secure-storage-resp-v1\textbackslash x00}) with the server's Ed25519 private key. In \texttt{send\_command}, the client calls \texttt{crypto.verify\_response} against its pinned \texttt{server\_public\_key\_b64} and rejects any forged, tampered, or mismatched reply.
+    \item \textbf{Access control, sharing, and expiration:} Each object's sidecar stores \texttt{owner\_public\_key\_b64}, \texttt{acl}, and \texttt{expirations}. Only the owner can invoke \texttt{share} or \texttt{delete}. \texttt{share} supports \texttt{"read"} (\texttt{["info", "read"]}), \texttt{"write"} (\texttt{["info", "read", "write"]}), and \texttt{"revoke"}, with an optional UNIX expiration timestamp checked by \texttt{\_has\_permission} on every request. When sharing an already-committed object, \texttt{cmd\_share} re-encrypts and re-wraps the CEK for the updated recipient set as a new version.
+\end{itemize}
+
+\subsection{Optimistic Concurrency and Dual-Anchor Rollback Detection}
+To prevent conflicting concurrent writes and detect storage rollbacks, every write includes \texttt{expected\_prev\_version}. Under \texttt{object\_lock}, \texttt{handle\_write} checks that \texttt{expected\_prev\_version} equals \texttt{committed\_versions[object\_id]["version"]} (0 for a newly created object) and that \texttt{package["version"] == current\_version + 1}. If another writer already committed, the server returns a \texttt{"Version conflict"} error so the stale writer must refresh. Otherwise, the server atomically writes the serialized package bytes to disk via \texttt{write\_bytes\_atomic} and records the new version and SHA-256 package digest in its in-memory \texttt{committed\_versions} dictionary.
+
+On \texttt{cmd\_read}, the client executes a strict verification sequence before returning plaintext:
+\begin{enumerate}
+    \item Verify the server's Ed25519 response signature against the pinned server key.
+    \item Compute \texttt{sha256(package\_bytes)} and verify that \texttt{package["version"] == committed\_version} and \texttt{pkg\_digest == committed\_digest}. This detects any disk-level rollback or tampering.
+    \item Compare \texttt{committed\_version} and \texttt{pkg\_digest} against the client's local \texttt{trusted\_versions[object\_id]} record. If \texttt{committed\_version < local\_version}, or if \texttt{committed\_version == local\_version} with a different digest, the client rejects the object as a rollback.
+    \item Unwrap the CEK with the client's X25519 private key, verify that \texttt{writer\_public\_key} holds \texttt{"write"} permission in the object's ACL (or is the owner), and decrypt and verify the payload signature via \texttt{decrypt\_verify} under $\text{AAD}$.
+    \item Update \texttt{trusted\_versions[object\_id]} and return the verified plaintext.
+\end{enumerate}
+If a write reply is lost over the network, the client can invoke \texttt{cmd\_get\_version} to query the server's signed committed version and digest instead of guessing whether the write committed.
+
+\section{Results \& Evaluation}
+We built an 18-test end-to-end TCP suite in \texttt{code/test\_secure\_object\_store.py} that launches a real multi-threaded \texttt{ServerState} TCP listener on \texttt{127.0.0.1} per test case and exercises the full protocol over sockets. Running \texttt{python -B -m unittest discover -v} on Windows (Python 3.13) passed all 18 tests in 1.718 seconds; the complete console output is saved in \texttt{test-results.txt}. Table~\ref{tab:results} summarizes the test categories and observed outcomes.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcp{3.8in}}
+\toprule
+\textbf{Category} & \textbf{Passed} & \textbf{Observed Outcome} \\
+\midrule
+Object operations & 6 & \texttt{new}, \texttt{write}, \texttt{read}, version increments, \texttt{list}, \texttt{info}, X25519 \texttt{share} (read \& write), and \texttt{delete} all succeeded over TCP. \\
+Authorization \& expiry & 3 & Unauthorized \texttt{read}, non-owner \texttt{delete} (even with write permission), revoked access, and expired share grants were all rejected. \\
+Replay \& server trust & 2 & Replaying an identical signed TCP command was rejected (\texttt{Replay detected}); a mismatched pinned server key rejected the reply. \\
+Storage integrity & 2 & Bit-flipping ciphertext bytes on disk and substituting object $B$'s package into object $A$ both failed authentication. \\
+Rollback \& restart & 3 & Disk rollback (\texttt{v1} restored after \texttt{v2}) and stale server commitment (\texttt{v1} when client knows \texttt{v2}) were rejected; a fresh client read \texttt{v2}. \\
+Concurrency \& status & 2 & Competing writer with stale \texttt{expected\_prev\_version} received \texttt{Version conflict}; \texttt{get\_version} returned committed status. \\
+\midrule
+\textbf{Total} & \textbf{18} & \textbf{All 18 end-to-end TCP tests passed (1.718s).} \\
+\bottomrule
+\end{tabular}
+\caption{Summary of end-to-end TCP security and functional tests.}
+\label{tab:results}
+\end{table}
+
+\subsection*{Rollback and Security Findings}
+The two rollback tests isolate each trust anchor independently. In \texttt{test\_rollback\_old\_package\_on\_disk}, the storage attacker restores \texttt{v1}'s validly signed and encrypted package bytes onto disk after \texttt{v2} was committed; the client rejects it immediately because the package's version and SHA-256 digest disagree with the server's signed \texttt{v2} commitment. In \texttt{test\_stale\_server\_commitment\_rejected\_by\_client\_history}, a controlled fixture reverts both the disk file and the server's \texttt{committed\_versions} record back to \texttt{v1}. Even though the package and server commitment agree on \texttt{v1} and pass AES-GCM and Ed25519 verification, the client rejects it because its local \texttt{trusted\_versions} record already observed \texttt{v2}. Meanwhile, \texttt{test\_fresh\_client\_downloads\_latest} confirms that a newly initialized client without local history securely bootstraps from the server's signed commitment.
+
+\section{Conclusions \& Future Work}
+Our Secure Object Store combines Ed25519/X25519 cryptography, nonce-based replay tracking, signed server responses, and dual-anchor version commitments to protect object confidentiality, authenticity, and freshness in untrusted storage. Our results demonstrate that AEAD integrity and freshness are distinct properties: AES-GCM and Ed25519 cannot detect valid historical packages on their own, whereas pairing a server-side commitment with client-side version history catches both disk rollbacks and stale server state.
+
+In this prototype, replay nonces, server signing keys, and committed version records are kept in memory during a server run, and object transport uses loopback TCP. Moving to production would require: (1) persisting server commitments, replay sets, and client version histories in protected durable storage across restarts; (2) wrapping TCP sockets in TLS with an operational public-key enrollment infrastructure; and (3) rotating object CEKs upon revocation so revoked users cannot decrypt future versions even if they retained an old CEK.
+
+\begin{thebibliography}{9}
+\bibitem{mcgrew2008rfc5116}
+D.~A. McGrew, ``An Interface and Algorithms for Authenticated Encryption,'' RFC 5116, IETF, 2008.
+
+\bibitem{nist2007gcm}
+M.~Dworkin, ``Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC,'' NIST Special Publication 800-38D, 2007.
+
+\bibitem{rfc8032eddsa}
+S.~Josefsson and I.~Liusvaara, ``Edwards-Curve Digital Signature Algorithm (EdDSA),'' RFC 8032, IETF, 2017.
+
+\bibitem{rfc7748x25519}
+A.~Langley, M.~Hamburg, and S.~Turner, ``Elliptic Curves for Security,'' RFC 7748, IETF, 2016.
+
+\bibitem{rfc5869hkdf}
+H.~Krawczyk and P.~Eronen, ``HMAC-based Extract-and-Expand Key Derivation Function (HKDF),'' RFC 5869, IETF, 2010.
+
+\bibitem{rfc8018pkcs5}
+K.~Moriarty, B.~Kaliski, and A.~Rusch, ``PKCS \#5: Password-Based Cryptography Specification Version 2.1,'' RFC 8018, IETF, 2017.
+
+\bibitem{li2004sundr}
+J.~Li, M.~Krohn, D.~Mazi\`eres, and D.~Shasha, ``Secure Untrusted Data Repository (SUNDR),'' in \emph{Proceedings of the 6th USENIX Symposium on Operating Systems Design and Implementation (OSDI)}, 2004.
+
+\bibitem{feldman2010sporc}
+A.~J. Feldman, W.~P. Zeller, M.~J. Freedman, and E.~W. Felten, ``SPORC: Group Collaboration using Untrusted Cloud Resources,'' in \emph{Proceedings of the 9th USENIX Symposium on Operating Systems Design and Implementation (OSDI)}, 2010.
+
+\bibitem{bind2026lec20}
+V.~Bindschaedler, ``CNT 5410: Computer and Network Security --- Lecture 20, Lecture 22, and Project Session 3,'' University of Florida, Fall 2026.
+\end{thebibliography}
+
+\end{document}
